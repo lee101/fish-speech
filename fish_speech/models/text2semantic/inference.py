@@ -55,26 +55,27 @@ def logits_to_probs(
     logits,
     temperature: torch.Tensor,
     top_p: torch.Tensor,
-    top_k: int,  # 注意: 我看到你传进来的是 int，这很关键
-) -> torch.Tensor:
-    sorted_logits, sorted_indices = torch.sort(logits, descending=True)
-    cum_probs = torch.cumsum(torch.nn.functional.softmax(sorted_logits, dim=-1), dim=-1)
+    top_k: int,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    # A token can only survive the (cum_probs > top_p) | (rank >= top_k) mask if it
+    # is within the top_k by logit, so select those directly instead of sorting the
+    # entire vocab (O(V) topk vs O(V log V) full sort). The kept-token set is
+    # identical to the original; only the sampling RNG draw count changes.
+    k = min(top_k, logits.shape[-1])
+    topk_logits, topk_indices = torch.topk(logits, k, dim=-1)
+    # Exact full-vocab softmax probabilities for the kept logits, via a single
+    # logsumexp over the full vocab (no sort needed).
+    log_denom = torch.logsumexp(logits, dim=-1, keepdim=True)
+    cum_probs = torch.cumsum(torch.exp(topk_logits - log_denom), dim=-1)
 
-    indices = torch.arange(sorted_logits.shape[-1], device=sorted_logits.device)
-    top_k_mask = indices >= top_k
-    sorted_indices_to_remove = (cum_probs > top_p) | top_k_mask
-    sorted_indices_to_remove[0] = False  # 单元素修改问题不大，或者写成 | (indices != 0)
+    to_remove = cum_probs > top_p
+    to_remove[..., 0] = False  # always keep the top-1 token
 
-    indices_to_remove = sorted_indices_to_remove.scatter(
-        dim=-1, index=sorted_indices, src=sorted_indices_to_remove
-    )
-    logits = torch.where(
-        indices_to_remove, float("-Inf"), logits
-    )  # 同样替换 masked_fill_ 为 torch.where
-    logits = logits / torch.clip(temperature, min=1e-5)
+    kept_logits = torch.where(to_remove, float("-Inf"), topk_logits)
+    kept_logits = kept_logits / torch.clip(temperature, min=1e-5)
 
-    probs = torch.nn.functional.softmax(logits, dim=-1)
-    return probs
+    probs = torch.nn.functional.softmax(kept_logits, dim=-1)
+    return probs, topk_indices
 
 
 def sample(
@@ -83,13 +84,14 @@ def sample(
     top_p: torch.Tensor,
     top_k: int,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    probs = logits_to_probs(
+    probs, topk_indices = logits_to_probs(
         logits=logits[0, -1],
         temperature=temperature,
         top_p=top_p,
         top_k=top_k,
     )
-    idx_next = multinomial_sample_one_no_sync(probs)
+    local = multinomial_sample_one_no_sync(probs)  # index into the top_k set
+    idx_next = topk_indices.gather(-1, local.long()).to(dtype=torch.int)
     return idx_next, probs
 
 
@@ -104,6 +106,8 @@ def decode_one_token_ar(
     audio_masks: torch.Tensor,
     audio_parts: torch.Tensor,
     previous_tokens: Optional[torch.Tensor] = None,
+    high_temp: Optional[torch.Tensor] = None,
+    high_top_p: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     forward_result = model.forward_generate(
         x,
@@ -122,11 +126,17 @@ def decode_one_token_ar(
         biased_logits, temperature=temperature, top_p=top_p, top_k=top_k
     )[0]
 
-    # RAS: also sample with high temp to use as fallback if token repeats
-    high_temp = torch.tensor(
-        RAS_HIGH_TEMP, device=temperature.device, dtype=temperature.dtype
-    )
-    high_top_p = torch.tensor(RAS_HIGH_TOP_P, device=top_p.device, dtype=top_p.dtype)
+    # RAS: also sample with high temp to use as fallback if token repeats.
+    # Constants are hoisted out of the loop by decode_n_tokens; create them lazily
+    # for the eager prefill call (which passes None).
+    if high_temp is None:
+        high_temp = torch.tensor(
+            RAS_HIGH_TEMP, device=temperature.device, dtype=temperature.dtype
+        )
+    if high_top_p is None:
+        high_top_p = torch.tensor(
+            RAS_HIGH_TOP_P, device=top_p.device, dtype=top_p.dtype
+        )
     main_token_high = sample(
         biased_logits, temperature=high_temp, top_p=high_top_p, top_k=top_k
     )[0]
@@ -145,8 +155,10 @@ def decode_one_token_ar(
 
     codebooks = [main_token_normal]
 
-    input_pos = torch.tensor([0], device=hidden_states.device, dtype=torch.long)
-    model.forward_generate_fast(hidden_states, input_pos)
+    # Reuse a preallocated [0, 1, ..., num_codebooks-1] index buffer instead of
+    # allocating a fresh input_pos tensor for every codebook of every token.
+    fast_input_pos = model._fast_input_pos
+    model.forward_generate_fast(hidden_states, fast_input_pos[0:1])
 
     a = codebooks[0] - model.config.semantic_begin_id
     a = torch.clamp(a, min=0, max=model.config.codebook_size - 1)
@@ -155,10 +167,9 @@ def decode_one_token_ar(
     codebooks.append(a)
 
     for codebook_idx in range(1, model.config.num_codebooks):
-        input_pos = torch.tensor(
-            [codebook_idx], device=hidden_states.device, dtype=torch.long
+        logits = model.forward_generate_fast(
+            hidden_states, fast_input_pos[codebook_idx : codebook_idx + 1]
         )
-        logits = model.forward_generate_fast(hidden_states, input_pos)
 
         short_logits = logits  # DualAR predicts config.codebook_size number of tokens
 
@@ -206,6 +217,12 @@ def decode_n_tokens(
     # [MODIFIED] Pre-fetch ID for efficiency loop
     im_end_id = model.tokenizer.get_token_id(IM_END_TOKEN)
 
+    # Hoist RAS sampling constants out of the per-token loop (created once).
+    high_temp = torch.tensor(
+        RAS_HIGH_TEMP, device=temperature.device, dtype=temperature.dtype
+    )
+    high_top_p = torch.tensor(RAS_HIGH_TOP_P, device=top_p.device, dtype=top_p.dtype)
+
     for i in tqdm(range(num_new_tokens)):
         with sdpa_kernel(SDPBackend.MATH):
             next_token = decode_one_token(
@@ -219,6 +236,8 @@ def decode_n_tokens(
                 semantic_logit_bias=semantic_logit_bias,
                 audio_masks=audio_masks,
                 audio_parts=audio_parts,
+                high_temp=high_temp,
+                high_top_p=high_top_p,
             ).clone()
 
         input_pos += 1
@@ -376,6 +395,12 @@ def init_model(checkpoint_path, device, precision, compile=False):
     model.fixed_temperature = torch.tensor(0.7, device=device, dtype=torch.float)
     model.fixed_top_p = torch.tensor(0.7, device=device, dtype=torch.float)
     model.fixed_repetition_penalty = torch.tensor(1.5, device=device, dtype=torch.float)
+
+    # Preallocated codebook position indices for the fast (DualAR) decoder, reused
+    # every token instead of allocating one tensor per codebook per step.
+    model._fast_input_pos = torch.arange(
+        model.config.num_codebooks, device=device, dtype=torch.long
+    )
 
     # Mark whether cache has been initialized
     model._cache_setup_done = False
